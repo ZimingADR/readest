@@ -1,0 +1,219 @@
+name: Fork Build (Windows x86_64 & iOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Create or update a GitHub Release with the built artifacts'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: apps/readest-app/package.json
+
+      - id: meta
+        run: |
+          VERSION=$(node -p "require('./apps/readest-app/package.json').version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG=""
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ "${{ inputs.create_release }}" = "true" ]; then
+            TAG="v${VERSION}-fork.${{ github.run_number }}"
+          fi
+
+          if [ -n "$TAG" ]; then
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" \
+                --target "${{ github.sha }}" \
+                --title "Readest ${TAG}" \
+                --notes "Fork build (Self-hosted local/BYOK features unlocked + Xiaomi MiMo TTS): Windows x86_64 installers and unsigned iOS .ipa."
+            fi
+          fi
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: setup vendors
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: windows-x86_64-fork-cargo
+
+      - name: create .env.local
+        shell: bash
+        run: |
+          cat > .env.local <<'EOF'
+          NEXT_PUBLIC_APP_PLATFORM=tauri
+          NEXT_PUBLIC_SELF_HOSTED=true
+          EOF
+          cp .env.local apps/readest-app/.env.local
+
+      - name: build Windows x86_64 NSIS installer
+        shell: bash
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          set -euo pipefail
+          cd apps/readest-app
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.fork.conf.json
+
+      - name: build Windows x86_64 portable executable
+        shell: bash
+        env:
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          set -euo pipefail
+          cd apps/readest-app
+          echo "NEXT_PUBLIC_PORTABLE_APP=true" >> .env.local
+          pnpm tauri build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.fork.conf.json
+
+      - name: stage Windows artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          mkdir -p dist-windows
+          cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe dist-windows/
+          cp target/x86_64-pc-windows-msvc/release/readest.exe "dist-windows/Readest_${VERSION}_x64-portable.exe"
+          ls -lh dist-windows/
+
+      - name: upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: readest-windows-x86_64
+          path: dist-windows/*
+
+      - name: upload Windows installers to GitHub Release
+        if: needs.prepare.outputs.release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          .github/scripts/retry.sh gh release upload "${{ needs.prepare.outputs.release_tag }}" dist-windows/* --clobber
+
+  build-ios:
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: setup node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: setup vendors
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: ios-arm64-fork-cargo
+
+      - name: create .env.local
+        run: |
+          cat > .env.local <<'EOF'
+          NEXT_PUBLIC_APP_PLATFORM=tauri
+          NEXT_PUBLIC_SELF_HOSTED=true
+          EOF
+          cp .env.local apps/readest-app/.env.local
+
+      - name: build unsigned iOS .ipa
+        env:
+          CI: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          set -euo pipefail
+          cd apps/readest-app
+          pnpm tauri ios build --no-sign --ci --config src-tauri/tauri.fork.conf.json
+          VERSION="${{ needs.prepare.outputs.version }}"
+          mkdir -p ../../dist-ios
+          cp src-tauri/gen/apple/build/arm64/Readest.ipa "../../dist-ios/Readest_${VERSION}_unsigned.ipa"
+          ls -lh ../../dist-ios/
+
+      - name: upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: readest-ios-unsigned-ipa
+          path: dist-ios/*
+
+      - name: upload iOS .ipa to GitHub Release
+        if: needs.prepare.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          .github/scripts/retry.sh gh release upload "${{ needs.prepare.outputs.release_tag }}" dist-ios/* --clobber

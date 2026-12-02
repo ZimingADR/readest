@@ -2,12 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { ensureCustomTTSServicesLoaded, useCustomTTSStore } from '@/store/customTTSStore';
+import { MIMO_TTS_MODEL } from '@/services/tts/providers/openaiCompatible';
 import { BoxedList, NavigationRow } from './primitives';
 import { AddButton } from './CustomTranslators';
 import SubPageHeader from './SubPageHeader';
 import CustomTTSServiceEditor from './CustomTTSServiceEditor';
 
-// undefined: the list; null: a new service; a string: that service.
+// undefined: the list; null: a new service; 'mimo': prefilled Xiaomi MiMo; a string: that service.
 type Editing = string | null | undefined;
 
 const CustomTTSServices: React.FC<{ onBack: () => void }> = ({ onBack }) => {
@@ -22,10 +23,21 @@ const CustomTTSServices: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   }, [envConfig]);
 
   if (editing !== undefined) {
+    const initialDraft =
+      editing === 'mimo'
+        ? {
+            name: 'Xiaomi MiMo',
+            baseUrl: 'https://api.xiaomimimo.com/v1',
+            model: MIMO_TTS_MODEL,
+            responseFormat: 'mp3' as const,
+            voices: '',
+          }
+        : undefined;
     return (
       <CustomTTSServiceEditor
         key={editing ?? 'new'}
-        service={services.find((s) => s.id === editing)}
+        service={editing === 'mimo' ? undefined : services.find((s) => s.id === editing)}
+        initialDraft={initialDraft}
         onBack={backToList}
       />
     );
@@ -37,7 +49,7 @@ const CustomTTSServices: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         parentLabel={_('TTS')}
         currentLabel={_('Custom TTS Services')}
         description={_(
-          'Read aloud with your own OpenAI-compatible speech service, such as OpenAI or a self-hosted Kokoro server. Its voices appear in the voice list for every book.',
+          'Read aloud with your own speech service, such as Xiaomi MiMo, OpenAI, or a self-hosted Kokoro server. Its voices appear in the voice list for every book.',
         )}
         onBack={onBack}
       />
@@ -54,8 +66,9 @@ const CustomTTSServices: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             ))}
           </BoxedList>
         )}
-        <div className='grid grid-cols-1'>
+        <div className='grid grid-cols-1 gap-2 sm:grid-cols-2'>
           <AddButton label={_('Add TTS Service')} onClick={() => setEditing(null)} />
+          <AddButton label={_('Add Xiaomi MiMo TTS')} onClick={() => setEditing('mimo')} />
         </div>
       </div>
     </div>

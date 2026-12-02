@@ -43,7 +43,7 @@ describe('Xiaomi MiMo native TTS compatibility', () => {
     );
   });
 
-  it('lists the eight MiMo voices without calling the nonexistent /audio/voices', async () => {
+  it('lists the nine MiMo voices without calling the nonexistent /audio/voices', async () => {
     const voices = await provider.getAllVoices();
     expect(voices.map((v) => [v.id, v.lang])).toEqual([
       ['mimo:冰糖', 'zh-CN'],
@@ -54,6 +54,7 @@ describe('Xiaomi MiMo native TTS compatibility', () => {
       ['mimo:Chloe', 'en-US'],
       ['mimo:Milo', 'en-US'],
       ['mimo:Dean', 'en-US'],
+      ['mimo:mimo_default', 'mul'],
     ]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -133,5 +134,51 @@ describe('Xiaomi MiMo native TTS compatibility', () => {
     await expect(provider.synthesize(req('冰糖'), new AbortController().signal)).rejects.toThrow(
       'MiMo returned no audio data',
     );
+  });
+
+  it('supports mimo-v2.5-tts-voicedesign with required user prompt and no audio.voice', async () => {
+    current.model = 'mimo-v2.5-tts-voicedesign';
+    current.instructions = 'Warm young female narrator';
+    current.responseFormat = 'wav';
+    const voices = await provider.getAllVoices();
+    expect(voices).toEqual([
+      { id: 'mimo:voicedesign', name: 'Voice Design', literalName: true, lang: 'mul' },
+    ]);
+
+    fetchMock.mockResolvedValue(response([82, 73, 70, 70]));
+    await provider.synthesize(req('voicedesign', 'Hello.'), new AbortController().signal);
+    const body = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(body).toEqual({
+      model: 'mimo-v2.5-tts-voicedesign',
+      messages: [
+        { role: 'user', content: 'Warm young female narrator' },
+        { role: 'assistant', content: 'Hello.' },
+      ],
+      audio: { format: 'wav' },
+    });
+  });
+
+  it('supports mimo-v2.5-tts-voiceclone with data URI without splitting at comma', async () => {
+    const sample = 'data:audio/mpeg;base64,SUQzAw==';
+    current.model = 'mimo-v2.5-tts-voiceclone';
+    current.voices = sample;
+    const voices = await provider.getAllVoices();
+    expect(voices).toEqual([
+      { id: 'mimo:voiceclone', name: 'Voice Clone', literalName: true, lang: 'mul' },
+    ]);
+
+    fetchMock.mockResolvedValue(response([1, 2, 3]));
+    await provider.synthesize(req('voiceclone', 'Cloned speech.'), new AbortController().signal);
+    const body = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(body).toEqual({
+      model: 'mimo-v2.5-tts-voiceclone',
+      messages: [{ role: 'assistant', content: 'Cloned speech.' }],
+      audio: { format: 'mp3', voice: sample },
+    });
+
+    const scope1 = provider.cacheScope(req('voiceclone', 'a'));
+    current.voices = 'data:audio/wav;base64,UklGRg==';
+    const scope2 = provider.cacheScope(req('voiceclone', 'a'));
+    expect(scope1).not.toBe(scope2);
   });
 });

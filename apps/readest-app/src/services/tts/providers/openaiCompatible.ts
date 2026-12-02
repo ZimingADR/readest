@@ -38,10 +38,17 @@ const VOICE_LIST_TIMEOUT_MS = 5000;
 
 // Xiaomi MiMo has no /audio/voices endpoint; its preset voices are fixed.
 // https://github.com/XiaomiMiMo/MiMo-Skills/tree/main/skills/mimo-v2-5-tts
+export const MIMO_TTS_MODEL = 'mimo-v2.5-tts';
+export const MIMO_VOICE_DESIGN_MODEL = 'mimo-v2.5-tts-voicedesign';
+export const MIMO_VOICE_CLONE_MODEL = 'mimo-v2.5-tts-voiceclone';
+
 const MIMO_VOICES: ListedVoice[] = [
   ...['冰糖', '茉莉', '苏打', '白桦'].map((name) => ({ name, lang: 'zh-CN' })),
   ...['Mia', 'Chloe', 'Milo', 'Dean'].map((name) => ({ name, lang: 'en-US' })),
+  { name: 'mimo_default', label: 'MiMo-默认', lang: MULTILINGUAL_LANG },
 ];
+
+const CLONE_VOICE_PREFIX = 'voiceclone';
 
 // MiMo serves speech only from chat completions, so any service on its host
 // (whatever the model) uses them; a proxy elsewhere keeps the OpenAI route.
@@ -51,6 +58,75 @@ export const isMiMoService = (service: Pick<CustomTTSService, 'baseUrl'>): boole
   } catch {
     return false;
   }
+};
+
+export const isMiMoVoiceDesign = (service: Pick<CustomTTSService, 'baseUrl' | 'model'>): boolean =>
+  isMiMoService(service) && service.model.trim() === MIMO_VOICE_DESIGN_MODEL;
+
+export const isMiMoVoiceClone = (service: Pick<CustomTTSService, 'baseUrl' | 'model'>): boolean =>
+  isMiMoService(service) && service.model.trim() === MIMO_VOICE_CLONE_MODEL;
+
+// Split comma-separated voice entries without breaking `data:audio/...;base64,...` URIs at their header comma.
+export const splitVoiceEntries = (raw?: string): string[] => {
+  if (!raw?.trim()) return [];
+  const entries: string[] = [];
+  let rest = raw.trim();
+  while (rest.length > 0) {
+    if (rest.startsWith('data:')) {
+      const match = rest.match(/^(data:[^,]*;base64,[A-Za-z0-9+/=]+)(?:\s*,\s*(.*))?$/s);
+      if (match) {
+        entries.push(match[1]!);
+        rest = (match[2] ?? '').trim();
+        continue;
+      }
+      entries.push(rest);
+      break;
+    }
+    const comma = rest.indexOf(',');
+    if (comma < 0) {
+      if (rest) entries.push(rest);
+      break;
+    }
+    const head = rest.slice(0, comma).trim();
+    if (head) entries.push(head);
+    rest = rest.slice(comma + 1).trim();
+  }
+  return entries;
+};
+
+const cloneVoiceKey = (index: number) =>
+  index === 0 ? CLONE_VOICE_PREFIX : `${CLONE_VOICE_PREFIX}-${index + 1}`;
+
+const toListedVoices = (entries: string[]): ListedVoice[] => {
+  let cloneIndex = 0;
+  return entries.map((entry) => {
+    if (entry.startsWith('data:')) {
+      const idx = cloneIndex++;
+      return {
+        name: cloneVoiceKey(idx),
+        label: idx === 0 ? 'Voice Clone' : `Voice Clone ${idx + 1}`,
+        lang: MULTILINGUAL_LANG,
+      };
+    }
+    return { name: entry };
+  });
+};
+
+const resolveVoiceParam = (service: CustomTTSService, voice: string): string => {
+  if (!voice.startsWith(CLONE_VOICE_PREFIX)) return voice;
+  const dataUris = splitVoiceEntries(service.voices).filter((entry) => entry.startsWith('data:'));
+  const idx =
+    voice === CLONE_VOICE_PREFIX ? 0 : Number(voice.slice(CLONE_VOICE_PREFIX.length + 1)) - 1;
+  return dataUris[idx] ?? voice;
+};
+
+const shortHash = (input: string): string => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
 };
 
 // Statuses that no later request can get past (bad key, wrong URL or model).
@@ -243,9 +319,14 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
 
   // The voices a service offers: the names typed for it, else the list it gives.
   async #serviceVoices(service: CustomTTSService): Promise<ListedVoice[]> {
-    const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
-    if (typed?.length) return typed.map((name) => ({ name }));
-    if (isMiMoService(service)) return MIMO_VOICES;
+    if (isMiMoVoiceDesign(service)) {
+      return [{ name: 'voicedesign', label: 'Voice Design', lang: MULTILINGUAL_LANG }];
+    }
+    const typed = splitVoiceEntries(service.voices);
+    if (typed.length) return toListedVoices(typed);
+    if (isMiMoService(service)) {
+      return isMiMoVoiceClone(service) ? [] : MIMO_VOICES;
+    }
     const key = `${service.id} ${service.baseUrl}`;
     const known = this.#lists.get(key);
     if (known) return known;
@@ -285,14 +366,20 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   }
 
   cacheScope(req: SpeechSynthesisRequest): string {
-    const service = this.#resolve(req.voice)?.service;
+    const resolved = this.#resolve(req.voice);
+    const service = resolved?.service;
     // Only a non-MP3 format joins the key, so existing MP3 caches stay valid.
     const format = service?.responseFormat;
+    const voiceParam =
+      service && resolved && resolved.voice.startsWith(CLONE_VOICE_PREFIX)
+        ? shortHash(resolveVoiceParam(service, resolved.voice))
+        : null;
     return JSON.stringify([
       service?.baseUrl,
       service?.model,
       service?.instructions,
       ...(format && format !== 'mp3' ? [format] : []),
+      ...(voiceParam ? [voiceParam] : []),
     ]);
   }
 
@@ -305,6 +392,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
     const isMiMo = isMiMoService(service);
+    const mimoFormat = service.responseFormat === 'wav' ? 'wav' : 'mp3';
+    const voiceDesign = isMiMoVoiceDesign(service);
+    const voiceClone = isMiMoVoiceClone(service);
+    const voiceParam = resolveVoiceParam(service, voice);
+    if (voiceClone && !voiceParam.startsWith('data:')) {
+      throw new SpeechSynthesisFatalError('MiMo Voice Clone requires an MP3 or WAV audio sample');
+    }
     // Follow the caller's signal only while the request is in flight: tauriFetch
     // rejects unhandled when a finished request is aborted.
     const controller = new AbortController();
@@ -314,11 +408,21 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       const body = isMiMo
         ? {
             model: service.model,
-            messages: [
-              ...(service.instructions ? [{ role: 'user', content: service.instructions }] : []),
-              { role: 'assistant', content: req.text },
-            ],
-            audio: { format: 'mp3', voice },
+            messages: voiceDesign
+              ? [
+                  {
+                    role: 'user',
+                    content: service.instructions?.trim() || 'Natural, clear reading voice.',
+                  },
+                  { role: 'assistant', content: req.text },
+                ]
+              : [
+                  ...(service.instructions
+                    ? [{ role: 'user', content: service.instructions }]
+                    : []),
+                  { role: 'assistant', content: req.text },
+                ],
+            audio: voiceDesign ? { format: mimoFormat } : { format: mimoFormat, voice: voiceParam },
           }
         : {
             model: service.model,

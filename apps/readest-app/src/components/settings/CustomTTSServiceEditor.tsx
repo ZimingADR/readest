@@ -1,12 +1,18 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { PiSpinner } from 'react-icons/pi';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useCustomTTSStore } from '@/store/customTTSStore';
 import {
   isMiMoService,
+  isMiMoVoiceClone,
+  isMiMoVoiceDesign,
+  MIMO_TTS_MODEL,
+  MIMO_VOICE_CLONE_MODEL,
+  MIMO_VOICE_DESIGN_MODEL,
   OpenAICompatibleSpeechProvider,
   speechEndpoint,
+  splitVoiceEntries,
 } from '@/services/tts/providers/openaiCompatible';
 import type { CustomTTSService } from '@/types/customTTS';
 import {
@@ -20,11 +26,71 @@ import SubPageHeader from './SubPageHeader';
 
 const BASE_URL_PRESETS = [
   'https://api.openai.com/v1',
+  'https://api.xiaomimimo.com/v1',
   'https://api.siliconflow.cn/v1',
   'http://127.0.0.1:8880/v1',
 ];
 
-const MODEL_PRESETS = ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'kokoro'];
+const MODEL_PRESETS = [
+  'gpt-4o-mini-tts',
+  'tts-1',
+  'tts-1-hd',
+  'kokoro',
+  MIMO_TTS_MODEL,
+  MIMO_VOICE_DESIGN_MODEL,
+  MIMO_VOICE_CLONE_MODEL,
+];
+
+const MIMO_MODELS = [
+  { id: MIMO_TTS_MODEL, label: 'Preset Voices (mimo-v2.5-tts)' },
+  { id: MIMO_VOICE_DESIGN_MODEL, label: 'Voice Design (mimo-v2.5-tts-voicedesign)' },
+  { id: MIMO_VOICE_CLONE_MODEL, label: 'Voice Clone (mimo-v2.5-tts-voiceclone)' },
+];
+
+const SERVICE_PRESETS: Array<{
+  label: string;
+  patch: Partial<Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>>;
+}> = [
+  {
+    label: 'Xiaomi MiMo',
+    patch: {
+      name: 'Xiaomi MiMo',
+      baseUrl: 'https://api.xiaomimimo.com/v1',
+      model: MIMO_TTS_MODEL,
+      responseFormat: 'mp3',
+      voices: '',
+    },
+  },
+  {
+    label: 'OpenAI',
+    patch: {
+      name: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini-tts',
+      responseFormat: 'mp3',
+    },
+  },
+  {
+    label: 'SiliconFlow',
+    patch: {
+      name: 'SiliconFlow',
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'FunAudioLLM/CosyVoice2-0.5B',
+      responseFormat: 'mp3',
+    },
+  },
+  {
+    label: 'Kokoro',
+    patch: {
+      name: 'Kokoro',
+      baseUrl: 'http://127.0.0.1:8880/v1',
+      model: 'kokoro',
+      responseFormat: 'mp3',
+    },
+  },
+];
+
+const MAX_CLONE_DATA_URI_CHARS = 10 * 1024 * 1024;
 
 type Draft = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -43,20 +109,41 @@ const Field: React.FC<{ id: string; label: string; children: React.ReactNode }> 
 
 interface CustomTTSServiceEditorProps {
   service?: CustomTTSService;
+  initialDraft?: Partial<Draft>;
   onBack: () => void;
 }
 
-const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service, onBack }) => {
+const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({
+  service,
+  initialDraft,
+  onBack,
+}) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
   const [draft, setDraft] = useState<Draft>(
-    service ?? { name: '', baseUrl: BASE_URL_PRESETS[0]!, model: MODEL_PRESETS[0]! },
+    service ?? {
+      name: '',
+      baseUrl: BASE_URL_PRESETS[0]!,
+      model: MODEL_PRESETS[0]!,
+      ...initialDraft,
+    },
   );
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
+  const cloneInputRef = useRef<HTMLInputElement>(null);
 
-  const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
+  const isMiMo = isMiMoService(draft);
+  const isVoiceDesign = isMiMoVoiceDesign(draft);
+  const isVoiceClone = isMiMoVoiceClone(draft);
+  const hasCloneSample = splitVoiceEntries(draft.voices).some((entry) => entry.startsWith('data:'));
+
+  const canSave =
+    !!draft.name.trim() &&
+    !!draft.baseUrl.trim() &&
+    !!draft.model.trim() &&
+    (!isVoiceDesign || !!draft.instructions?.trim()) &&
+    (!isVoiceClone || hasCloneSample);
 
   const update = (patch: Partial<Draft>) => {
     setDraft((d) => ({ ...d, ...patch }));
@@ -74,6 +161,40 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     voices: draft.voices?.trim(),
   });
 
+  const handleCloneFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const ext = file.name.split('.').pop()?.toLowerCase();
+    const mime =
+      file.type === 'audio/wav' || file.type === 'audio/x-wav' || ext === 'wav'
+        ? 'audio/wav'
+        : file.type === 'audio/mpeg' || file.type === 'audio/mp3' || ext === 'mp3'
+          ? 'audio/mpeg'
+          : null;
+    if (!mime) {
+      setError(_('MiMo Voice Clone only supports .mp3 and .wav audio files.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const base64Part = result.split(',')[1] ?? '';
+      if (!base64Part) {
+        setError(_('Failed to read audio sample.'));
+        return;
+      }
+      const dataUri = `data:${mime};base64,${base64Part}`;
+      if (dataUri.length > MAX_CLONE_DATA_URI_CHARS) {
+        setError(_('Encoded audio sample exceeds MiMo 10 MB limit.'));
+        return;
+      }
+      update({ voices: dataUri });
+    };
+    reader.onerror = () => setError(_('Failed to read audio sample.'));
+    reader.readAsDataURL(file);
+  };
+
   // Lists the service's voices and speaks a short sample with the first one,
   // straight from this device.
   const handleTest = async () => {
@@ -87,6 +208,9 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
         async () => true,
       );
       const voices = await provider.getAllVoices();
+      if (!voices.length) {
+        throw new Error(_('No voices available. Please check your model and sample settings.'));
+      }
       const { audio } = await provider.synthesize(
         {
           lang: 'en',
@@ -137,10 +261,25 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
         parentLabel={_('Custom TTS Services')}
         currentLabel={service ? service.name : _('Add TTS Service')}
         description={_(
-          'Use your own API key with an OpenAI-compatible speech service. Requests go directly from this device to the service.',
+          'Use your own API key with an OpenAI-compatible speech service or Xiaomi MiMo TTS. Requests go directly from this device to the service.',
         )}
         onBack={onBack}
       />
+
+      {!service && (
+        <div className='flex flex-wrap gap-2 px-1'>
+          {SERVICE_PRESETS.map((preset) => (
+            <button
+              key={preset.label}
+              type='button'
+              className='btn btn-ghost btn-xs eink-bordered'
+              onClick={() => update(preset.patch)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <BoxedList>
         <Field id='tts-name' label={_('Name')}>
@@ -197,43 +336,127 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
               <option key={model} value={model} />
             ))}
           </datalist>
+          {isMiMo && (
+            <div className='flex flex-wrap gap-1.5 pt-1'>
+              {MIMO_MODELS.map((m) => (
+                <button
+                  key={m.id}
+                  type='button'
+                  className={`btn btn-xs ${
+                    draft.model === m.id ? 'btn-contrast' : 'btn-ghost eink-bordered'
+                  }`}
+                  onClick={() => update({ model: m.id })}
+                >
+                  {m.id}
+                </button>
+              ))}
+            </div>
+          )}
         </Field>
-        <Field id='tts-voices' label={_('Voices')}>
-          <input
-            id='tts-voices'
-            type='text'
-            className={inputClass}
-            value={draft.voices ?? ''}
-            onChange={(e) => update({ voices: e.target.value })}
-            placeholder='Kore, Puck, Zephyr'
-          />
-        </Field>
-        <Field id='tts-instructions' label={_('Instructions')}>
+        {isVoiceClone ? (
+          <Field id='tts-clone-sample' label={_('Voice Sample (MP3 / WAV)')}>
+            <div className='flex flex-wrap items-center gap-2'>
+              <input
+                ref={cloneInputRef}
+                id='tts-clone-sample'
+                type='file'
+                accept='.mp3,.wav,audio/mpeg,audio/wav'
+                className='hidden'
+                onChange={handleCloneFileChange}
+              />
+              <button
+                type='button'
+                className='btn btn-ghost btn-sm eink-bordered'
+                onClick={() => cloneInputRef.current?.click()}
+              >
+                {hasCloneSample ? _('Replace Audio Sample') : _('Upload Audio Sample')}
+              </button>
+              {hasCloneSample && (
+                <>
+                  <span className='text-success text-xs'>
+                    {_('Sample ready ({{kb}} KB)', {
+                      kb: Math.round((draft.voices?.length ?? 0) / 1024),
+                    })}
+                  </span>
+                  <button
+                    type='button'
+                    className='btn btn-ghost btn-xs text-error'
+                    onClick={() => update({ voices: '' })}
+                  >
+                    {_('Clear')}
+                  </button>
+                </>
+              )}
+            </div>
+          </Field>
+        ) : (
+          !isVoiceDesign && (
+            <Field id='tts-voices' label={_('Voices')}>
+              <input
+                id='tts-voices'
+                type='text'
+                className={inputClass}
+                value={draft.voices ?? ''}
+                onChange={(e) => update({ voices: e.target.value })}
+                placeholder={
+                  isMiMo
+                    ? _(
+                        'Leave empty for MiMo presets (冰糖, 茉莉, 苏打, 白桦, Mia, Chloe, Milo, Dean, mimo_default)',
+                      )
+                    : 'Kore, Puck, Zephyr'
+                }
+              />
+            </Field>
+          )
+        )}
+        <Field
+          id='tts-instructions'
+          label={isVoiceDesign ? _('Voice Design Prompt (Required)') : _('Instructions')}
+        >
           <textarea
             id='tts-instructions'
             className='textarea textarea-sm eink-bordered w-full'
             rows={3}
             value={draft.instructions ?? ''}
             onChange={(e) => update({ instructions: e.target.value })}
-            placeholder={_('Optional, for models that accept a speaking style')}
+            placeholder={
+              isVoiceDesign
+                ? _(
+                    'Required: describe age, gender, timbre, tone and pace (e.g. Warm young female narrator)',
+                  )
+                : isMiMo
+                  ? _('Optional: natural language style or director prompt for MiMo')
+                  : _('Optional, for models that accept a speaking style')
+            }
           />
         </Field>
-        {!isMiMoService(draft) && (
-          <SettingsRow label={_('Format')}>
-            <SettingsSelect
-              value={draft.responseFormat ?? 'mp3'}
-              onChange={(e) =>
-                update({ responseFormat: e.target.value as CustomTTSService['responseFormat'] })
-              }
-              ariaLabel={_('Format')}
-              options={[
-                { value: 'mp3', label: 'MP3' },
-                { value: 'wav', label: 'WAV' },
-                { value: 'none', label: _('Default') },
-              ]}
-            />
-          </SettingsRow>
-        )}
+        <SettingsRow label={_('Format')}>
+          <SettingsSelect
+            value={
+              isMiMo
+                ? draft.responseFormat === 'wav'
+                  ? 'wav'
+                  : 'mp3'
+                : (draft.responseFormat ?? 'mp3')
+            }
+            onChange={(e) =>
+              update({ responseFormat: e.target.value as CustomTTSService['responseFormat'] })
+            }
+            ariaLabel={_('Format')}
+            options={
+              isMiMo
+                ? [
+                    { value: 'mp3', label: 'MP3' },
+                    { value: 'wav', label: 'WAV' },
+                  ]
+                : [
+                    { value: 'mp3', label: 'MP3' },
+                    { value: 'wav', label: 'WAV' },
+                    { value: 'none', label: _('Default') },
+                  ]
+            }
+          />
+        </SettingsRow>
         <SettingsSwitchRow
           label={_('Enabled')}
           checked={!draft.disabled}
