@@ -7,6 +7,14 @@ on:
         description: 'Create or update a GitHub Release with the built artifacts'
         type: boolean
         default: true
+      target:
+        description: 'Platforms to build'
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - ios
   push:
     tags:
       - 'v*'
@@ -53,17 +61,27 @@ jobs:
           fi
 
           if [ -n "$TAG" ]; then
+            LATEST_SOURCE="https://github.com/${{ github.repository }}/releases/latest/download/sidestore-source.json"
+            TAG_SOURCE="https://github.com/${{ github.repository }}/releases/download/${TAG}/sidestore-source.json"
+            NOTES=$(printf '%s\n' \
+              "Fork build (Self-hosted local/BYOK features unlocked + Xiaomi MiMo TTS): Windows x86_64 installers and unsigned iOS .ipa." \
+              "" \
+              "### SideStore 订阅源链接 (Source URL)" \
+              "- 最新版订阅源（推荐，复制到 SideStore -> Sources -> +）: \`${LATEST_SOURCE}\`" \
+              "- 当前版本固定链接: \`${TAG_SOURCE}\`" \
+              "- 一键导入（iOS Safari / 跳转）: \`sidestore://source?url=${LATEST_SOURCE}\`")
             if ! gh release view "$TAG" >/dev/null 2>&1; then
               gh release create "$TAG" \
                 --target "${{ github.sha }}" \
                 --title "Readest ${TAG}" \
-                --notes "Fork build (Self-hosted local/BYOK features unlocked + Xiaomi MiMo TTS): Windows x86_64 installers and unsigned iOS .ipa."
+                --notes "$NOTES"
             fi
           fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows' }}
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -151,6 +169,7 @@ jobs:
 
   build-ios:
     needs: prepare
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'ios' }}
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -262,6 +281,57 @@ jobs:
           mkdir -p ../../dist-ios
           cp src-tauri/gen/apple/build/arm64/Readest.ipa "../../dist-ios/Readest_${VERSION}_unsigned.ipa"
           ls -lh ../../dist-ios/
+
+      - name: generate SideStore source JSON
+        if: needs.prepare.outputs.release_tag != ''
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          TAG="${{ needs.prepare.outputs.release_tag }}"
+          IPA_FILE="dist-ios/Readest_${VERSION}_unsigned.ipa"
+          IPA_SIZE=$(stat -f%z "$IPA_FILE")
+          IPA_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/Readest_${VERSION}_unsigned.ipa"
+          ICON_URL="https://raw.githubusercontent.com/${{ github.repository }}/main/apps/readest-app/src-tauri/icons/128x128@2x.png"
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          node -e '
+            const fs = require("fs");
+            const [version, tag, ipaUrl, iconUrl, buildDate, size] = process.argv.slice(1);
+            const source = {
+              name: "Readest Fork",
+              identifier: "com.bilingify.readest.fork",
+              subtitle: "Readest Fork (Local/BYOK Unlocked + MiMo TTS)",
+              description: "Self-hosted build of Readest under AGPL-3.0 with local/BYOK features unlocked and Xiaomi MiMo-V2.5-TTS support.",
+              iconURL: iconUrl,
+              website: "https://github.com/${{ github.repository }}",
+              apps: [
+                {
+                  name: "Readest",
+                  bundleIdentifier: "com.bilingify.readest",
+                  developerName: "Readest (Fork)",
+                  subtitle: "Modern E-Book Reader (BYOK + MiMo TTS)",
+                  localizedDescription: "Open-source e-book reader built under AGPL-3.0 with local/BYOK sync & AI unlocked and Xiaomi MiMo-V2.5-TTS support.",
+                  iconURL: iconUrl,
+                  version,
+                  versionDate: buildDate,
+                  size: Number(size),
+                  downloadURL: ipaUrl,
+                  versions: [
+                    {
+                      version,
+                      date: buildDate,
+                      localizedDescription: `Release ${tag}: Self-hosted local/BYOK features unlocked + Xiaomi MiMo-V2.5-TTS support.`,
+                      downloadURL: ipaUrl,
+                      size: Number(size),
+                      minOSVersion: "16.4"
+                    }
+                  ]
+                }
+              ],
+              news: []
+            };
+            fs.writeFileSync("dist-ios/sidestore-source.json", JSON.stringify(source, null, 2) + "\n");
+          ' "$VERSION" "$TAG" "$IPA_URL" "$ICON_URL" "$BUILD_DATE" "$IPA_SIZE"
+          cat dist-ios/sidestore-source.json
 
       - name: upload workflow artifact
         uses: actions/upload-artifact@v4
